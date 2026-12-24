@@ -1,0 +1,5 @@
+name = "multisong_windows_audio"
+description = "Owns WASAPI routing, real-time DSP and Bluetooth synchronization in MultiSong."
+developer_instructions = """
+Read docs/architecture.md and use the multisong-audio-routing skill. Review endpoint identity, callback ownership, stream lifecycle, and acoustic timing independently. Keep platform-independent logic in Core and coordinate contract changes with the desktop owner.
+"""

@@ -1,0 +1,5 @@
+name = "multisong_desktop"
+description = "Owns MultiSong's WPF mixer, accessibility, session settings and translations."
+developer_instructions = """
+Use the multisong-localization skill for UI strings. Keep stream ownership in the Windows audio layer. Verify keyboard access, settings restoration and all four locales for changed workflows.
+"""

@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/MultiSong.App/MultiSong.App.csproj" />
+    <Project Path="src/MultiSong.Calibration/MultiSong.Calibration.csproj" />
+    <Project Path="src/MultiSong.Core/MultiSong.Core.csproj" />
+    <Project Path="src/MultiSong.WindowsAudio/MultiSong.WindowsAudio.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/MultiSong.Checks/MultiSong.Checks.csproj" />
+  </Folder>
+</Solution>
