@@ -9,6 +9,7 @@ internal sealed class StereoBuffer
     private readonly object gate = new();
     private readonly float[] samples;
     private readonly int capacity;
+    private readonly bool keepTimelineOnUnderrun;
     private double readPosition;
     private long writePosition;
     private long validFrom;
@@ -19,9 +20,10 @@ internal sealed class StereoBuffer
     private bool primed;
     private long resumeAt;
 
-    public StereoBuffer(int sampleRate, int capacityMs = 400)
+    public StereoBuffer(int sampleRate, int capacityMs = 400, bool keepTimelineOnUnderrun = false)
     {
         SampleRate = sampleRate;
+        this.keepTimelineOnUnderrun = keepTimelineOnUnderrun;
         capacity = sampleRate * capacityMs / 1000;
         samples = new float[capacity * 2];
     }
@@ -67,10 +69,21 @@ internal sealed class StereoBuffer
         validFrom = Math.Max(validFrom, writePosition - capacity);
     }
 
-    public bool Read(Span<float> destination, int targetRate, double targetMs, long firstSampleTime = 0)
+    public bool Read(Span<float> destination, int targetRate, double targetMs, long firstSampleTime = 0,
+        bool correctClockDrift = true) =>
+        Read(destination, targetRate, targetMs, out _, firstSampleTime, correctClockDrift);
+
+    public bool Read(Span<float> destination, int targetRate, double targetMs,
+        out int missingFrames, long firstSampleTime = 0, bool correctClockDrift = true)
     {
         lock (gate)
         {
+            missingFrames = 0;
+            if (!correctClockDrift)
+            {
+                filteredError = 0;
+                drift = 0;
+            }
             if (interpolator is null || targetRate != renderRate)
             {
                 interpolator = new SincInterpolator(SampleRate, targetRate);
@@ -108,6 +121,7 @@ internal sealed class StereoBuffer
             {
                 if (available < target)
                 {
+                    missingFrames = destination.Length / 2;
                     destination.Clear();
                     return false;
                 }
@@ -119,15 +133,9 @@ internal sealed class StereoBuffer
                 primed = true;
             }
 
-            var error = (available - target) / target;
-            var duration = destination.Length / 2.0 / targetRate;
-            filteredError += Math.Clamp(duration / 1.5, 0, 1) * (error - filteredError);
-            // The integral term eliminates a persistent clock-rate mismatch.
-            drift = Math.Clamp(drift + 0.0015 * filteredError * duration,
-                -MaxRateCorrection, MaxRateCorrection);
-            var correction = Math.Clamp(drift + 0.012 * filteredError,
-                -MaxRateCorrection, MaxRateCorrection);
-            var ratio = baseRatio * (1 + correction);
+            var ratio = correctClockDrift
+                ? CorrectedRatio(baseRatio, (available - target) / target, destination.Length / 2.0 / targetRate)
+                : baseRatio;
 
             for (var offset = 0; offset < destination.Length; offset += 2)
             {
@@ -135,9 +143,19 @@ internal sealed class StereoBuffer
                 if (whole + SincInterpolator.LookAhead >= writePosition)
                 {
                     destination[offset..].Clear();
-                    readPosition = writePosition;
-                    validFrom = writePosition;
-                    primed = false;
+                    missingFrames = (destination.Length - offset) / 2;
+                    if (keepTimelineOnUnderrun)
+                    {
+                        // The device still plays these frames as silence. Move its source cursor
+                        // with the device so late audio does not shift it behind the other outputs.
+                        readPosition += missingFrames * ratio;
+                    }
+                    else
+                    {
+                        readPosition = writePosition;
+                        validFrom = writePosition;
+                        primed = false;
+                    }
                     return false;
                 }
 
@@ -150,10 +168,19 @@ internal sealed class StereoBuffer
         }
     }
 
+    private double CorrectedRatio(double baseRatio, double error, double duration)
+    {
+        filteredError += Math.Clamp(duration / 1.5, 0, 1) * (error - filteredError);
+        // The integral term eliminates a persistent clock-rate mismatch.
+        drift = Math.Clamp(drift + 0.0015 * filteredError * duration, -MaxRateCorrection, MaxRateCorrection);
+        var correction = Math.Clamp(drift + 0.012 * filteredError, -MaxRateCorrection, MaxRateCorrection);
+        return baseRatio * (1 + correction);
+    }
+
     public (double BufferedMs, double DriftPpm) GetStatus()
     {
         lock (gate)
-            return ((writePosition - readPosition) * 1000 / SampleRate, drift * 1_000_000);
+            return (Math.Max(0, writePosition - readPosition) * 1000 / SampleRate, drift * 1_000_000);
     }
 
     public void Clear()

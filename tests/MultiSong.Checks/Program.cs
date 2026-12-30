@@ -15,7 +15,10 @@ var checks = new (string Name, Action Run)[]
     ("Bundled click and bong form a recognizable acoustic probe", CalibrationChecks.MatchesBundledProbe),
     ("Resampling retains channel values and clears a discontinuity", AudioBufferChecks.RetainsChannelValues),
     ("Elastic buffer compensates a sustained clock mismatch", AudioBufferChecks.FollowsClockMismatch),
-    ("A capture gap or sustained pause identifies the first frame after a seek", AudioBufferChecks.DetectsTheFirstResumedFrame),
+    ("Continuous correction can be toggled without flushing or changing playback position", AudioBufferChecks.TogglesClockCorrectionDuringPlayback),
+    ("A brief render underrun preserves the source timeline", AudioBufferChecks.BriefUnderrunKeepsTimeline),
+    ("A coordinated recovery requires sustained starvation", AudioBufferChecks.RecoversOnlyFromSustainedStarvation),
+    ("Source pauses preserve a healthy route and armed recovery marks the first fresh frame", AudioBufferChecks.DetectsTheFirstResumedFrame),
     ("Two output callback cadences share a resume boundary", AudioBufferChecks.ResumesOnCommonTimeline),
     ("A late output joins the current source frame and does not replay stale audio", AudioBufferChecks.JoinsAfterResumeBoundary)
 };

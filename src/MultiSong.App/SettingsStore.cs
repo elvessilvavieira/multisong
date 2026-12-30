@@ -12,6 +12,7 @@ internal sealed class AppSettings
     public string? MicrophoneId { get; set; }
     public string? ProbePath { get; set; }
     public bool MaintainAcousticSync { get; set; }
+    public bool CorrectClockDrift { get; set; } = true;
     public double MasterVolume { get; set; } = 80;
     public string? MasterEqualizer { get; set; }
     public bool OutputSelectionSaved { get; set; }

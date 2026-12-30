@@ -10,14 +10,15 @@ internal sealed class RoutingSession : IDisposable
 {
     internal const int SampleRate = 48000;
     private const int PumpBlockFrames = SampleRate / 50;
-    private const double CaptureTargetMs = 70;
-    private const int ResumeLeadMs = 125;
+    private const double CaptureTargetMs = 200;
+    private const int ResumeLeadMs = 265;
+    private const int AutomaticProbeQuietFrames = SampleRate * 10;
 
     private readonly object probeGate = new();
     private readonly ManualResetEvent shutdown = new(false);
     private readonly Dictionary<string, RenderOutput> outputs = new(StringComparer.OrdinalIgnoreCase);
     private readonly StereoEqualizer masterEqualizer = new(SampleRate);
-    private readonly SourceResumeDetector resumeDetector = new(SampleRate);
+    private readonly SourceResumeDetector resumeDetector = new();
     private MMDevice? sourceEndpoint;
     private WasapiCapture? capture;
     private EndpointFormat? captureFormat;
@@ -30,19 +31,25 @@ internal sealed class RoutingSession : IDisposable
     private ProbeSession? probeSession;
     private int probeMode;
     private bool stopping;
+    private bool correctClockDrift;
     private long capturedFrames;
+    private long captureGaps;
+    private long coordinatedRestarts;
+    private int sourceQuietFrames;
 
     public RoutingSession(string sourceId, IReadOnlyList<AudioEndpoint> endpoints,
-        IReadOnlyDictionary<string, SignalSettings> outputSettings, SignalSettings master)
+        IReadOnlyDictionary<string, SignalSettings> outputSettings, SignalSettings master,
+        bool correctClockDrift = true)
     {
         masterSettings = master;
+        this.correctClockDrift = correctClockDrift;
         using var enumerator = new MMDeviceEnumerator();
         try
         {
             sourceEndpoint = enumerator.GetDevice(sourceId);
             capture = new EventLoopbackCapture(sourceEndpoint);
             captureFormat = new EndpointFormat(capture.WaveFormat);
-            captureBuffer = new StereoBuffer(capture.WaveFormat.SampleRate);
+            captureBuffer = new StereoBuffer(capture.WaveFormat.SampleRate, capacityMs: 900);
             capture.DataAvailable += OnCaptured;
             capture.RecordingStopped += OnCaptureStopped;
 
@@ -52,7 +59,8 @@ internal sealed class RoutingSession : IDisposable
                 try
                 {
                     device = enumerator.GetDevice(endpoint.Id);
-                    outputs.Add(endpoint.Id, new RenderOutput(device, outputSettings[endpoint.Id], GetProbeMode));
+                    outputs.Add(endpoint.Id, new RenderOutput(device, outputSettings[endpoint.Id],
+                        GetProbeMode, IsClockDriftCorrectionEnabled));
                 }
                 catch (Exception error) when (error is COMException or NotSupportedException or InvalidOperationException)
                 {
@@ -84,6 +92,9 @@ internal sealed class RoutingSession : IDisposable
         ?? outputs.Values.Select(output => output.Failure).FirstOrDefault(error => error is not null);
 
     public long CapturedFrames => Interlocked.Read(ref capturedFrames);
+    public RouteDiagnostics GetDiagnostics() =>
+        new(Interlocked.Read(ref captureGaps), Interlocked.Read(ref coordinatedRestarts));
+    public bool IsSourceQuietForProbe => Volatile.Read(ref sourceQuietFrames) >= AutomaticProbeQuietFrames;
 
     public IReadOnlyList<string> GetOutputIds() => outputs.Keys.ToArray();
 
@@ -91,13 +102,17 @@ internal sealed class RoutingSession : IDisposable
 
     public void SetMaster(SignalSettings settings) => Volatile.Write(ref masterSettings, settings);
 
+    public void SetClockDriftCorrection(bool enabled) => Volatile.Write(ref correctClockDrift, enabled);
+
+    private bool IsClockDriftCorrectionEnabled() => Volatile.Read(ref correctClockDrift);
+
     public void SetOutput(string id, SignalSettings settings)
     {
         if (outputs.TryGetValue(id, out var output))
             output.SetSettings(settings);
     }
 
-    public IDisposable BeginProbeSession(bool bypassOutputDelay)
+    public IDisposable BeginProbeSession(bool bypassOutputDelay, CancellationTokenSource? yieldToSource)
     {
         lock (probeGate)
         {
@@ -105,7 +120,13 @@ internal sealed class RoutingSession : IDisposable
             if (probeSession is not null)
                 throw new InvalidOperationException("A speaker test is already running.");
 
-            probeSession = new ProbeSession(this);
+            if (yieldToSource is not null && !IsSourceQuietForProbe)
+            {
+                _ = yieldToSource.CancelAsync();
+                throw new OperationCanceledException(yieldToSource.Token);
+            }
+
+            probeSession = new ProbeSession(this, yieldToSource);
             Volatile.Write(ref probeMode, bypassOutputDelay ? 2 : 1);
             return probeSession;
         }
@@ -212,6 +233,11 @@ internal sealed class RoutingSession : IDisposable
         var test = new float[PumpBlockFrames * 2];
         var origin = Stopwatch.GetTimestamp();
         var written = 0L;
+        var lastCoordinatedResume = origin;
+        var recoveryPending = false;
+        var captureGap = new SustainedUnderrun(SampleRate * 40 / 1000);
+        var sourceWasAudible = false;
+        var startedPresentation = false;
         try
         {
             while (!shutdown.WaitOne(4))
@@ -230,23 +256,46 @@ internal sealed class RoutingSession : IDisposable
                 {
                     var frames = (int)Math.Min(PumpBlockFrames, expected - written);
                     var sourceSamples = source.AsSpan(0, frames * 2);
-                    var captureReady = captureBuffer!.Read(sourceSamples, SampleRate, CaptureTargetMs);
+                    var captureReady = captureBuffer!.Read(sourceSamples, SampleRate, CaptureTargetMs,
+                        out int missingSourceFrames, correctClockDrift: IsClockDriftCorrectionEnabled());
                     foreach (var output in outputs.Values)
+                        recoveryPending |= output.TakeRecoveryRequest();
+
+                    if (recoveryPending && Stopwatch.GetElapsedTime(lastCoordinatedResume) >= TimeSpan.FromMilliseconds(750))
                     {
-                        if (output.TakeRecoveryRequest())
-                            resumeDetector.MarkGap();
+                        resumeDetector.MarkGap();
+                        recoveryPending = false;
+                        Trace.TraceInformation("MultiSong output recovery scheduled after sustained starvation.");
                     }
+
                     var resumeOffset = resumeDetector.Observe(sourceSamples, captureReady);
+                    sourceWasAudible |= resumeDetector.FirstAudibleOffset >= 0;
+                    if (sourceWasAudible && captureGap.Observe(missingSourceFrames, frames))
+                        Interlocked.Increment(ref captureGaps);
+                    Volatile.Write(ref sourceQuietFrames, resumeDetector.QuietFrames);
                     masterEqualizer.Process(sourceSamples, Volatile.Read(ref masterSettings));
                     var blockTime = origin + written * Stopwatch.Frequency / SampleRate;
 
                     lock (probeGate)
                     {
+                        if (resumeDetector.FirstAudibleOffset >= 0 && probeSession is { YieldToSource: { } cancellation } pendingProbe)
+                        {
+                            EndProbeSession(pendingProbe);
+                            _ = cancellation.CancelAsync();
+                            resumeOffset = resumeDetector.FirstAudibleOffset;
+                            resumeDetector.AcknowledgeResume();
+                            Trace.TraceInformation("MultiSong deferred an acoustic probe because source playback resumed.");
+                        }
+
                         if (probeSession is null)
                         {
                             if (resumeOffset >= 0)
                             {
-                                var presentAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency * ResumeLeadMs / 1000;
+                                if (startedPresentation)
+                                    Interlocked.Increment(ref coordinatedRestarts);
+                                startedPresentation = true;
+                                lastCoordinatedResume = Stopwatch.GetTimestamp();
+                                var presentAt = lastCoordinatedResume + Stopwatch.Frequency * ResumeLeadMs / 1000;
                                 foreach (var output in outputs.Values)
                                     output.AppendAtResume(sourceSamples[resumeOffset..], presentAt);
                             }
@@ -334,8 +383,9 @@ internal sealed class RoutingSession : IDisposable
         public int Position;
     }
 
-    private sealed class ProbeSession(RoutingSession owner) : IDisposable
+    private sealed class ProbeSession(RoutingSession owner, CancellationTokenSource? yieldToSource) : IDisposable
     {
+        public CancellationTokenSource? YieldToSource { get; } = yieldToSource;
         public void Dispose() => owner.EndProbeSession(this);
     }
 

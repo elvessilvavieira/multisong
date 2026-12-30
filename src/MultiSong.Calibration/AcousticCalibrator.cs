@@ -19,7 +19,8 @@ public sealed class AcousticCalibrator(AudioRouter router)
         string microphoneId,
         string probeWavePath,
         CancellationToken cancellationToken = default,
-        bool quickCheck = false)
+        bool quickCheck = false,
+        CancellationTokenSource? yieldToSource = null)
     {
         ArgumentNullException.ThrowIfNull(outputIds);
         ArgumentException.ThrowIfNullOrWhiteSpace(microphoneId);
@@ -33,7 +34,7 @@ public sealed class AcousticCalibrator(AudioRouter router)
         var matcher = new ProbeMatcher(probe.Samples, probe.SampleRate);
         var recordDurationMs = Math.Ceiling(probe.DurationMs) + AcousticSearchMs;
 
-        using var probeSession = router.BeginProbeSession(bypassOutputDelay: true);
+        using var probeSession = router.BeginProbeSession(bypassOutputDelay: true, yieldToSource);
         await using var microphone = new TimedMicrophoneCapture(microphoneId);
         var microphoneRate = await microphone.WaitUntilReadyAsync(cancellationToken).ConfigureAwait(false);
         await Task.Delay(DeviceWarmUpMs, cancellationToken).ConfigureAwait(false);

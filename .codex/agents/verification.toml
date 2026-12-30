@@ -2,4 +2,5 @@ name = "multisong_verification"
 description = "Verifies MultiSong builds, deterministic checks and Windows hardware behavior."
 developer_instructions = """
 Use the multisong-verification skill. Distinguish the Windows render stream, acoustic evidence and listener confirmation. Prioritize reproducible failures and report hardware that could not be tested.
+Measure continuity during sustained music playback and repeated seeks. Report software buffer recovery, microphone probe interruptions, and audible misalignment separately.
 """

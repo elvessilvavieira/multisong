@@ -8,7 +8,10 @@ public sealed record OutputStatus(
     double BufferedMs,
     long Underruns,
     bool Failed,
-    float Peak);
+    float Peak,
+    long LateRenderCallbacks);
+
+public sealed record RouteDiagnostics(long CaptureGaps, long CoordinatedRestarts);
 
 /// <summary>Routes a Windows playback endpoint to independently processed outputs.</summary>
 public sealed class AudioRouter : IDisposable
@@ -19,6 +22,7 @@ public sealed class AudioRouter : IDisposable
     private readonly Dictionary<string, SignalSettings> outputSettings = new(StringComparer.OrdinalIgnoreCase);
     private SignalSettings master = SignalSettings.Default;
     private RoutingSession? session;
+    private bool correctClockDrift = true;
     private bool disposed;
 
     public bool IsRunning
@@ -34,6 +38,11 @@ public sealed class AudioRouter : IDisposable
     public long CapturedFrames
     {
         get { lock (gate) return session?.CapturedFrames ?? 0; }
+    }
+
+    public bool IsSourceQuietForProbe
+    {
+        get { lock (gate) return session?.IsSourceQuietForProbe == true; }
     }
 
     public IReadOnlyList<string> ActiveOutputIds
@@ -72,7 +81,7 @@ public sealed class AudioRouter : IDisposable
                 endpoint => endpoint.Id,
                 endpoint => outputSettings.GetValueOrDefault(endpoint.Id)
                             ?? SignalSettings.Default with { DelayMs = estimated[endpoint.Id] });
-            session = new RoutingSession(sourceEndpointId, activeOutputs, settings, master);
+            session = new RoutingSession(sourceEndpointId, activeOutputs, settings, master, correctClockDrift);
         }
     }
 
@@ -96,6 +105,17 @@ public sealed class AudioRouter : IDisposable
         }
     }
 
+    /// <summary>Changes adaptive clock-rate correction without reopening streams or changing relative delays.</summary>
+    public void SetClockDriftCorrection(bool enabled)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            correctClockDrift = enabled;
+            session?.SetClockDriftCorrection(enabled);
+        }
+    }
+
     public void SetOutput(string outputEndpointId, float gain, double delayMs, IReadOnlyList<EqualizerBand> bands)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(outputEndpointId);
@@ -114,11 +134,16 @@ public sealed class AudioRouter : IDisposable
         lock (gate) return session?.GetStatus() ?? [];
     }
 
+    public RouteDiagnostics? GetDiagnostics()
+    {
+        lock (gate) return session?.GetDiagnostics();
+    }
+
     /// <summary>Temporarily replaces the captured source with silence and supplied probe audio.</summary>
-    public IDisposable BeginProbeSession(bool bypassOutputDelay)
+    public IDisposable BeginProbeSession(bool bypassOutputDelay, CancellationTokenSource? yieldToSource = null)
     {
         lock (gate)
-            return RequireSession().BeginProbeSession(bypassOutputDelay);
+            return RequireSession().BeginProbeSession(bypassOutputDelay, yieldToSource);
     }
 
     /// <summary>

@@ -78,6 +78,13 @@ internal sealed class StereoDelay
         fadeLength = Math.Max(1, sampleRate / 25);
     }
 
+    public void Reset()
+    {
+        Array.Clear(history);
+        cursor = 0;
+        initialized = false;
+    }
+
     public void Process(Span<float> stereo, double delayMs)
     {
         var requestedDelay = Math.Clamp((int)Math.Round(framesPerMs * delayMs), 0, capacity - 1);

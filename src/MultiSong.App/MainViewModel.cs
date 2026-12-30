@@ -11,7 +11,7 @@ internal sealed class MainViewModel : Bindable, IDisposable
 {
     internal sealed record Choice<T>(T Key, string Name);
     private const string MasterTarget = "";
-    private static readonly TimeSpan CheckInterval = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan AutoProbeDeferral = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan RouteSettlingTime = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan ReconnectInterval = TimeSpan.FromSeconds(10);
     private const double AutomaticAdjustmentDeadbandMs = 2;
@@ -33,6 +33,7 @@ internal sealed class MainViewModel : Bindable, IDisposable
     private string? activeSource;
     private string[] activeOutputs = [];
     private string? statusKey;
+    private RouteDiagnostics? diagnostics;
     private object[] statusArguments = [];
     private bool refreshingDevices;
     private bool rebuildingEqualizer;
@@ -41,12 +42,12 @@ internal sealed class MainViewModel : Bindable, IDisposable
     private bool calibrationVerified;
     private DateTimeOffset nextAcousticCheck = DateTimeOffset.MaxValue;
     private DateTimeOffset nextRouteRetry;
-    private long lastUnderruns;
     internal Task? AutomaticProbeTask { get; private set; }
 
     internal MainViewModel(AppSettings settings)
     {
         this.settings = settings;
+        router.SetClockDriftCorrection(settings.CorrectClockDrift);
         masterEqualizer = SettingsStore.ReadEqualizer(settings.MasterEqualizer);
         calibrator = new AcousticCalibrator(router);
         saveTimer.Tick += (_, _) => SaveSettings();
@@ -80,6 +81,7 @@ internal sealed class MainViewModel : Bindable, IDisposable
             foreach (var output in outputs)
                 output.RefreshLocalization();
             Notify(nameof(MasterVolumeText));
+            Notify(nameof(RouteDetails));
             NotifyRouteState();
             ScheduleSave();
         }
@@ -132,6 +134,20 @@ internal sealed class MainViewModel : Bindable, IDisposable
         }
     }
 
+    public bool CorrectClockDrift
+    {
+        get => settings.CorrectClockDrift;
+        set
+        {
+            if (value == settings.CorrectClockDrift)
+                return;
+            router.SetClockDriftCorrection(value);
+            settings.CorrectClockDrift = value;
+            Notify();
+            ScheduleSave();
+        }
+    }
+
     public double MasterVolume
     {
         get => settings.MasterVolume;
@@ -151,6 +167,9 @@ internal sealed class MainViewModel : Bindable, IDisposable
     public bool IsBusy => probeRun is not null;
     public bool CanEdit => !IsBusy;
     public string RoutingAction => Localizer.Format(wantsRouting ? "Stop" : "Start");
+    public string RouteDetails => diagnostics is { } live
+        ? Localizer.Format("RouteDiagnostics", live.CaptureGaps, live.CoordinatedRestarts)
+        : "";
     public string StatusText
     {
         get
@@ -241,11 +260,11 @@ internal sealed class MainViewModel : Bindable, IDisposable
     {
         RefreshDevices();
         if (!IsBusy && MaintainAcousticSync && wantsRouting && router.IsRunning &&
-            router.LastError is null && activeOutputs.Length >= 2 && HasBundledProbe &&
+            router.LastError is null && router.IsSourceQuietForProbe && activeOutputs.Length >= 2 && HasBundledProbe &&
             microphones.Any(input => input.Id == MicrophoneId && !input.IsBluetooth) &&
             DateTimeOffset.UtcNow >= nextAcousticCheck)
         {
-            nextAcousticCheck = DateTimeOffset.UtcNow + CheckInterval;
+            nextAcousticCheck = DateTimeOffset.MaxValue;
             AutomaticProbeTask = RunProbeAsync(calibrate: true, automatic: true);
         }
     }
@@ -455,7 +474,6 @@ internal sealed class MainViewModel : Bindable, IDisposable
             router.Start(SourceId!, wantedOutputs);
             activeSource = SourceId;
             activeOutputs = wantedOutputs;
-            lastUnderruns = 0;
             nextAcousticCheck = DateTimeOffset.UtcNow + RouteSettlingTime;
             SetStatus(null);
             return true;
@@ -502,6 +520,7 @@ internal sealed class MainViewModel : Bindable, IDisposable
     private void StopRouter()
     {
         router.Stop();
+        Set(ref diagnostics, null, nameof(RouteDetails));
         activeSource = null;
         activeOutputs = [];
         foreach (var output in outputs)
@@ -536,22 +555,16 @@ internal sealed class MainViewModel : Bindable, IDisposable
     {
         if (!router.IsRunning)
             return;
+        Set(ref diagnostics, router.GetDiagnostics(), nameof(RouteDetails));
         var statuses = router.GetStatus().ToDictionary(status => status.EndpointId, StringComparer.Ordinal);
         foreach (var output in outputs.Where(output => output.Selected))
             output.UpdateStatus(statuses.GetValueOrDefault(output.Id));
-        var underruns = statuses.Values.Sum(status => status.Underruns);
-        if (!IsBusy)
+        if (!IsBusy && (router.LastError is not null || statuses.Values.Any(status => status.Failed)))
         {
-            if (calibrationVerified && underruns - lastUnderruns >= 2)
+            if (calibrationVerified)
                 MarkCalibrationUnverified();
-            if (router.LastError is not null || statuses.Values.Any(status => status.Failed))
-            {
-                if (calibrationVerified)
-                    MarkCalibrationUnverified();
-                SetStatus("RouteInterrupted");
-            }
+            SetStatus("RouteInterrupted");
         }
-        lastUnderruns = underruns;
     }
 
     private void MarkCalibrationUnverified()
@@ -576,6 +589,11 @@ internal sealed class MainViewModel : Bindable, IDisposable
     {
         if (IsBusy || !ValidateRoute())
             return;
+        if (automatic && !router.IsSourceQuietForProbe)
+        {
+            nextAcousticCheck = DateTimeOffset.UtcNow + AutoProbeDeferral;
+            return;
+        }
         string? microphoneId = MicrophoneId;
         if (calibrate && !microphones.Any(microphone => microphone.Id == microphoneId))
         {
@@ -615,6 +633,10 @@ internal sealed class MainViewModel : Bindable, IDisposable
 
         using var cancellation = new CancellationTokenSource();
         probeRun = cancellation;
+        if (calibrate)
+            nextAcousticCheck = DateTimeOffset.MaxValue;
+        Trace.TraceInformation(automatic ? "MultiSong automatic acoustic check began during a pause." :
+            "MultiSong user-requested audio probe began.");
         SetStatus(automatic ? "AutoChecking" : calibrate ? "Calibrating" : "Testing");
         try
         {
@@ -626,7 +648,8 @@ internal sealed class MainViewModel : Bindable, IDisposable
             }
 
             var result = await calibrator.CalibrateAsync(outputIds, microphoneId!, asset!, cancellation.Token,
-                quickCheck: automatic && calibrationVerified);
+                quickCheck: automatic, yieldToSource: automatic ? cancellation : null);
+            cancellation.Token.ThrowIfCancellationRequested();
             var offsets = result.Outputs.ToDictionary(item => item.OutputId, item => item.AddedDelayMs, StringComparer.Ordinal);
             var ids = outputIds.ToHashSet(StringComparer.Ordinal);
             var previous = settings.Calibrations.FindLast(item => ids.SetEquals(item.Delays.Keys));
@@ -641,16 +664,24 @@ internal sealed class MainViewModel : Bindable, IDisposable
             ApplyOutputs();
             SetStatus("CalibrationFinished", result.MaximumJitterMs);
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        catch (Exception exception) when (cancellation.IsCancellationRequested &&
+            exception is OperationCanceledException or InvalidOperationException)
         {
-            SetStatus("Cancelled");
+            if (automatic && !router.IsSourceQuietForProbe)
+            {
+                nextAcousticCheck = DateTimeOffset.UtcNow + AutoProbeDeferral;
+                SetStatus(null);
+            }
+            else
+            {
+                SetStatus("Cancelled");
+            }
         }
         catch (CalibrationSignalException exception)
         {
             Debug.WriteLine(exception);
-            calibrationVerified = false;
-            if (router.IsRunning)
-                ApplyOutputs();
+            if (exception.Reason == CalibrationFailure.RouteInterrupted && calibrationVerified)
+                MarkCalibrationUnverified();
             if (exception.Reason == CalibrationFailure.NotDetected && exception.MissedOutputs.Count > 0)
             {
                 var names = exception.MissedOutputs.Select(id =>
@@ -672,8 +703,6 @@ internal sealed class MainViewModel : Bindable, IDisposable
         finally
         {
             probeRun = null;
-            if (calibrate)
-                nextAcousticCheck = DateTimeOffset.UtcNow + CheckInterval;
             if (temporaryRoute)
             {
                 wantsRouting = false;

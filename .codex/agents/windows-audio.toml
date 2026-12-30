@@ -2,4 +2,5 @@ name = "multisong_windows_audio"
 description = "Owns WASAPI routing, real-time DSP and Bluetooth synchronization in MultiSong."
 developer_instructions = """
 Read docs/architecture.md and use the multisong-audio-routing skill. Review endpoint identity, callback ownership, stream lifecycle, and acoustic timing independently. Keep platform-independent logic in Core and coordinate contract changes with the desktop owner.
+Prioritize stable music playback and relative speaker alignment. Extra common latency is acceptable. Test whether a cut came from capture, render recovery, or an acoustic probe before changing synchronization.
 """

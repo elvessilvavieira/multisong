@@ -70,7 +70,8 @@ internal sealed class OutputViewModel(AudioEndpoint endpoint, OutputSettings set
     public string EngineDetails => status switch
     {
         { Failed: true } => Localizer.Format("FailedLabel"),
-        { } live => Localizer.Format("EngineDetails", live.DriftPpm, live.BufferedMs, live.Underruns),
+        { } live => Localizer.Format("EngineDetails", live.DriftPpm, live.BufferedMs, live.Underruns,
+            live.LateRenderCallbacks),
         _ => ""
     };
 

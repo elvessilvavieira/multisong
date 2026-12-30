@@ -1,42 +1,40 @@
 namespace MultiSong.Core.Audio;
 
-// Detect the first audible frame after missing capture data or a sustained quiet source.
-internal sealed class SourceResumeDetector(int sampleRate)
+// Tracks source activity and locates the first usable frame for an explicitly armed restart.
+internal sealed class SourceResumeDetector
 {
     private const float AudibleLevel = 0.0001f;
-    // A natural pause shorter than the playback queue can still have audible
-    // material waiting to render. Only re-anchor sustained silence or capture gaps.
-    private readonly int quietLimit = sampleRate * 140 / 1000;
-    private int quietFrames;
     private bool resuming = true;
 
+    public int QuietFrames { get; private set; }
+    public int FirstAudibleOffset { get; private set; }
+
     public void MarkGap() => resuming = true;
+    public void AcknowledgeResume() => resuming = false;
 
     public int Observe(ReadOnlySpan<float> stereo, bool captureReady)
     {
-        if (!captureReady)
-        {
-            MarkGap();
-            return -1;
-        }
-
+        FirstAudibleOffset = -1;
+        int resumeOffset = -1;
         for (var offset = 0; offset < stereo.Length; offset += 2)
         {
             if (Math.Abs(stereo[offset]) < AudibleLevel && Math.Abs(stereo[offset + 1]) < AudibleLevel)
             {
-                if (quietFrames < quietLimit && ++quietFrames == quietLimit)
-                    MarkGap();
+                if (QuietFrames < int.MaxValue)
+                    QuietFrames++;
                 continue;
             }
 
-            quietFrames = 0;
-            if (resuming)
+            if (FirstAudibleOffset < 0)
+                FirstAudibleOffset = offset;
+            QuietFrames = 0;
+            if (resuming && captureReady)
             {
                 resuming = false;
-                return offset;
+                resumeOffset = offset;
             }
         }
 
-        return -1;
+        return resumeOffset;
     }
 }

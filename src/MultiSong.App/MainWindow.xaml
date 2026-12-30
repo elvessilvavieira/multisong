@@ -56,6 +56,7 @@
                                        Margin="0,9,0,10" />
                             <Button Content="{DynamicResource OpenMixer}" HorizontalAlignment="Left"
                                     Click="OpenMixer" />
+                            <TextBlock Text="{Binding RouteDetails}" Style="{StaticResource Caption}" Margin="0,8,0,0" />
                             <Separator Margin="0,15,0,11" Background="{StaticResource BorderBrush}" />
                             <DockPanel>
                                 <TextBlock DockPanel.Dock="Left" Text="{DynamicResource MasterVolume}"
@@ -73,7 +74,10 @@
                         <StackPanel>
                             <TextBlock Text="{DynamicResource Synchronization}" Style="{StaticResource SectionTitle}" />
                             <TextBlock Text="{DynamicResource AutoSyncHelp}" Style="{StaticResource Caption}"
-                                       Margin="0,5,0,2" />
+                                       Margin="0,5,0,8" />
+                            <CheckBox Content="{DynamicResource CorrectDrift}" Foreground="{StaticResource TextBrush}"
+                                      IsChecked="{Binding CorrectClockDrift, Mode=TwoWay}" Margin="0,0,0,4" />
+                            <TextBlock Text="{DynamicResource CorrectDriftHelp}" Style="{StaticResource Caption}" />
                             <Label Content="{DynamicResource Microphone}" Target="{Binding ElementName=MicrophonePicker}"
                                    Foreground="{StaticResource MutedBrush}" Padding="0,10,0,6" />
                             <ComboBox x:Name="MicrophonePicker" ItemsSource="{Binding Microphones}" DisplayMemberPath="Name"
